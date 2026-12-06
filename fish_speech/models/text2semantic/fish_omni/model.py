@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 from loguru import logger
-from safetensors import safe_open
+from safetensors.torch import load as load_safetensors
 from tokenizers import Tokenizer
 from torch import Tensor
 from torch.types import Device
@@ -124,19 +124,31 @@ class FishOmniModel(nn.Module):
 def iter_checkpoint_tensors(
     checkpoint_dir: Path, *, skip_prefixes: tuple[str, ...]
 ) -> Iterator[tuple[str, Tensor]]:
-    """(name, CPU tensor) of every safetensors tensor not under skip_prefixes."""
+    """(name, CPU tensor) of every safetensors tensor not under skip_prefixes.
+
+    Each shard is read whole with one plain read. safe_open hands out mmap views,
+    and copying those to the GPU faults the pages in one by one: measured on a DGX
+    Spark, 10.9s for a 2.6 GB shard, where a plain read plus parse takes 3.0s.
+    Shards that hold only skipped tensors are not read at all.
+    """
     index_path = checkpoint_dir / "model.safetensors.index.json"
     if index_path.exists():
         with open(index_path, encoding="utf-8") as f:
             weight_map = json.load(f)["weight_map"]
-        shards = sorted({checkpoint_dir / name for name in weight_map.values()})
+        shards = sorted(
+            {
+                checkpoint_dir / name
+                for key, name in weight_map.items()
+                if not key.startswith(skip_prefixes)
+            }
+        )
     else:
         shards = [checkpoint_dir / "model.safetensors"]
     for shard in shards:
-        with safe_open(str(shard), framework="pt", device="cpu") as f:
-            for key in f.keys():
-                if not key.startswith(skip_prefixes):
-                    yield key, f.get_tensor(key)
+        tensors = load_safetensors(shard.read_bytes())
+        for key, tensor in tensors.items():
+            if not key.startswith(skip_prefixes):
+                yield key, tensor
 
 
 def is_fish_omni_checkpoint(path: str | Path) -> bool:

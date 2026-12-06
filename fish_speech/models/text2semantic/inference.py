@@ -26,6 +26,7 @@ from fish_speech.content_sequence import (
     VQPart,
 )
 from fish_speech.conversation import Conversation, Message
+from fish_speech.models.dac.modded_dac import Transformer as CodecTransformer
 from fish_speech.models.text2semantic.errors import InvalidInputError
 from fish_speech.models.text2semantic.fish_omni.chunking import (
     DRAMA3_CHUNK_MAX_NEW_TOKENS,
@@ -63,6 +64,7 @@ from fish_speech.models.text2semantic.llama import (
     NaiveTransformer,
 )
 from fish_speech.tokenizer import IM_END_TOKEN
+from fish_speech.utils.checkpoint import assert_no_meta_tensors
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
@@ -527,11 +529,14 @@ def load_codec_model(codec_checkpoint_path, device, precision=torch.bfloat16):
     """
     config_path = Path(__file__).parent.parent.parent / "configs" / "modded_dac_vq.yaml"
     cfg = OmegaConf.load(str(config_path))
-    codec = instantiate(cfg)
+    # The meta device skips three 1 GiB causal masks and every random weight;
+    # the checkpoint below supplies the weights and _init_buffers the masks.
+    with torch.device("meta"):
+        codec = instantiate(cfg)
 
-    state_dict = torch.load(
-        codec_checkpoint_path, map_location="cpu", mmap=True, weights_only=True
-    )
+    # No mmap: faulting the pages in reads at roughly 200 MB/s where a plain
+    # read of the same file reaches over 1 GB/s.
+    state_dict = torch.load(codec_checkpoint_path, map_location="cpu", weights_only=True)
     if "state_dict" in state_dict:
         state_dict = state_dict["state_dict"]
     if any("generator" in k for k in state_dict):
@@ -546,14 +551,18 @@ def load_codec_model(codec_checkpoint_path, device, precision=torch.bfloat16):
         for buffer in module._non_persistent_buffers_set
     }
     state_dict = {k: v for k, v in state_dict.items() if k not in rebuilt_buffers}
-    codec.load_state_dict(state_dict, strict=True)
+    codec.load_state_dict(state_dict, strict=True, assign=True)
     codec.eval()
     for module in list(codec.modules()):
         if is_parametrized(module, "weight"):
             remove_parametrizations(module, "weight", leave_parametrized=True)
         elif hasattr(module, "weight_g"):
             torch.nn.utils.remove_weight_norm(module)
+    for module in codec.modules():
+        if isinstance(module, CodecTransformer):
+            module._init_buffers(device)
     codec.to(device=device, dtype=precision)
+    assert_no_meta_tensors(codec, codec_checkpoint_path)
     logger.info(f"Loaded codec {codec_checkpoint_path} on {device} ({precision})")
     return codec
 

@@ -114,7 +114,10 @@ class Transformer(nn.Module):
         """Create the RoPE table and the causal mask on `device`.
 
         Neither buffer is persistent, so no checkpoint restores them and
-        the loader calls this again once the weights have landed.
+        the loader calls this again once the weights have landed. The RoPE
+        table is computed on the CPU and then moved: the GPU's cos and sin
+        differ in the last bit, which changes 0.7% of the table after the
+        bf16 cast and so the decoded audio.
         """
         if self.config.pos_embed_type == "rope":
             self.register_buffer(
@@ -123,8 +126,7 @@ class Transformer(nn.Module):
                     327680,
                     self.config.head_dim,
                     self.config.rope_base,
-                    device=device,
-                ),
+                ).to(device),
                 persistent=False,
             )
         else:
